@@ -96,8 +96,9 @@ export async function POST(req: Request) {
     title: z.string().describe("The title of the movie to get details for"),
   }),
   execute: async ({ title }) => {
+    
     try {
-      const apiKey = process.env.OMDB_API_KEY; 
+      const apiKey = process.env.OMDb_API_KEY; 
       if (!apiKey) throw new Error("OMDb API key is not defined in environment variables");
 
       const res = await fetch(`http://www.omdbapi.com/?t=${encodeURIComponent(title)}&apikey=${apiKey}`);
