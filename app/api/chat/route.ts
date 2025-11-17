@@ -1,125 +1,99 @@
-import { connectToDatabase, } from "@/app/db/mongoDb";
-import { openai } from "@ai-sdk/openai";
-import {
-  convertToModelMessages,
-  stepCountIs,
-  streamText,
-  tool,
-  UIMessage,
-} from "ai";
-import z from "zod";
+import { openai } from '@ai-sdk/openai';
+import { streamText, UIMessage, convertToModelMessages, createIdGenerator, validateUIMessages } from 'ai';
+import { auth } from '@/lib/auth';
+import { getConversations, getUserConversationById, loadChat, saveChat } from '@/lib/chat';
 
-export const maxDuration = 30; // 30 seconds
-
-
-// const databaseToolSchema = z.object({
-//   collection: z.string().min(1).describe("The collection to query"),
-//   filter: z.record(z.string(), z.any()).optional().describe("MongoDB filter object"),
-//   limit: z.number().int().positive().max(100).optional(),
-// });
+// Allow streaming responses up to 30 seconds
+export const maxDuration = 30;
 
 export async function POST(req: Request) {
-  const { messages }: { messages: UIMessage[] } = await req.json();
+  try {
+    // Get the authenticated session
+    const session = await auth.api.getSession({
+      headers: req.headers,
+    });
 
-  const result = streamText({
-    model: openai("gpt-4o"),
-    messages: convertToModelMessages(messages),
-    system: 'Thank you Abdulahi Abdirashid Mohamed for helping me with this project',
-    stopWhen: stepCountIs(5),
-    tools: {
-      weather: tool({
-        description: "Get the weather in a location (fahrenheit)",
-        inputSchema: z.object({
-          location: z.string().describe("The location to get the weather for"),
-        }),
-        execute: async ({ location }) => {
-          const temperature = Math.round(Math.random() * (90 - 32) + 32);
-          return { location, temperature };
-        },
-      }),
-
-      convertFahrenheitToCelsius: tool({
-        description: "Convert a temperature in fahrenheit to celsius",
-        inputSchema: z.object({
-          temperature: z.number().describe("The temperature in fahrenheit to convert"),
-        }),
-        execute: async ({ temperature }) => {
-          const celsius = Math.round((temperature - 32) * (5 / 9));
-          return { celsius };
-        },
-      }),
-
-     database: tool({
-  description: "Query movies, users, or reviews collections with optional filters and limit. Returns structured results.",
-  inputSchema: z.object({
-    collection: z.enum(["movies", "users", "reviews"]).describe("The collection to query"),
-    filter: z.record(z.string(), z.any()).default({}).describe("MongoDB filter object (default: {})"),
-    limit: z.number().int().positive().max(100).default(50).describe("Max number of documents to return"),
-  }),
-  execute: async ({ collection, filter = {}, limit = 50 }) => {
-    try {
-      const db = await connectToDatabase();
-      const col = db.db.collection(collection); 
-
-     
-      const cleanFilter: Record<string, any> = {};
-      for (const key in filter) {
-        const value = filter[key];
-        if (typeof value === "string") {
-          if (value.startsWith("startsWith:")) cleanFilter[key] = { $regex: `^${value.slice(11)}`, $options: "i" };
-          else if (value.startsWith(">")) { const num = Number(value.slice(1)); if (!isNaN(num)) cleanFilter[key] = { $gt: num }; }
-          else if (value.startsWith("<")) { const num = Number(value.slice(1)); if (!isNaN(num)) cleanFilter[key] = { $lt: num }; }
-          else cleanFilter[key] = value;
-        } else if (value !== undefined && value !== null) {
-          cleanFilter[key] = value;
-        }
-      }
-
-      const documents = await col.find(cleanFilter).limit(limit).toArray();
-      const count = await col.countDocuments(cleanFilter);
-
-      return { 
-        // collection, 
-        // filter: cleanFilter, 
-        // count, 
-        // limit, 
-        // returned: documents.length, 
-        documents };
-    } catch (err) {
-      return { error: true, message: "The database cannot be accessed at the moment. Please try again.", collection };
+    if (!session) {
+      return new Response('Unauthorized', { status: 401 });
     }
-  },
-}),
-    omdb: tool({
-  description: "Get movie details from OMDb API",
-  inputSchema: z.object({
-    title: z.string().describe("The title of the movie to get details for"),
-  }),
-  execute: async ({ title }) => {
+
+    // Following AI SDK best practices: expect either full messages or single message
+    const body = await req.json();
+    const { messages, message: singleMessage, id: conversationId } = body;
+
+    if (!conversationId) {
+      return new Response('Conversation ID is required', { status: 400 });
+    }
+
+    // Validate conversation ownership
+    const conversation = await getUserConversationById(conversationId, session.user.id);
+    if (!conversation) {
+      return new Response('Conversation not found', { status: 404 });
+    }
+
+    let allMessages: UIMessage[];
+
+    if (singleMessage) {
+      // Following Vercel guide: load previous messages and append new one
+      const previousMessages = await loadChat(conversationId);
+      allMessages = [...previousMessages, singleMessage];
+    } else if (messages) {
+      // Fallback: use all messages (less efficient)
+      allMessages = messages;
+    } else {
+      return new Response('No messages provided', { status: 400 });
+    }
+
+    // Validate messages following Vercel guide
+    let validatedMessages: UIMessage[];
+    try {
+      validatedMessages = await validateUIMessages({
+        messages: allMessages,
+        // Add tools, metadataSchema, dataPartsSchema here if needed
+      });
+    } catch (error) {
+      console.error('Message validation failed:', error);
+      // For now, use messages as-is, but log the error
+      validatedMessages = allMessages;
+    }
+
+    // Stream the AI response with proper persistence following Vercel guide
+    const result = streamText({
+      model: openai('gpt-4o'),
+      system: 'You are a helpful AI assistant. Be concise and helpful in your responses.',
+      messages: convertToModelMessages(validatedMessages),
+    });
+
+    // Use consumeStream to handle client disconnects (Vercel guide recommendation)
+    // Note: consumeStream() is called without await to not block the response
+    result.consumeStream();
+
+    console.log('About to return stream response with originalMessages:', validatedMessages.length);
     
-    try {
-      const apiKey = process.env.OMDb_API_KEY; 
-      if (!apiKey) throw new Error("OMDb API key is not defined in environment variables");
+    return result.toUIMessageStreamResponse({
+      originalMessages: validatedMessages,
+      // Generate consistent server-side IDs for persistence
+      generateMessageId: createIdGenerator({
+        prefix: 'msg',
+        size: 16,
+      }),
+      onFinish: async ({ messages }) => {
+        // Following Vercel guide: save all messages including the new assistant response
+        console.log('onFinish called with messages:', messages.length);
+        console.log('All messages:', JSON.stringify(messages, null, 2));
+        console.log('Last message role:', messages[messages.length - 1]?.role);
+        console.log('Last message content:', messages[messages.length - 1]?.parts);
+        try {
+          await saveChat({ chatId: conversationId, messages });
+          console.log('Messages saved successfully in onFinish');
+        } catch (error) {
+          console.error('Error saving messages in onFinish:', error);
+        }
+      },
+    });
 
-      const res = await fetch(`http://www.omdbapi.com/?t=${encodeURIComponent(title)}&apikey=${apiKey}`);
-      const data = await res.json();
-
-      if (data.Response === "False") {
-        return { error: true, message: data.Error || "Movie not found" };
-      }
-
-      return { movie: data };
-    } catch (err: any) {
-      return { error: true, message: err.message || "Failed to fetch movie details" };
-    }
-  },
-}),
-
-      
-
-
-    },
-  });
-
-  return result.toUIMessageStreamResponse();
+  } catch (error) {
+    console.error('Chat API error:', error);
+    return new Response('Internal Server Error', { status: 500 });
+  }
 }
